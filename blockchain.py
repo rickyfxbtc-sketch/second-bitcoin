@@ -93,7 +93,35 @@ class Blockchain:
         self.chain = [self.create_genesis_block()]
         self.difficulty = 4
         self.mining_reward = 50
-        self.balances = {}
+        # UTXO set: key -> {"address":, "amount":}
+        # key is f"{tx_id}:{counter}"
+        self.utxos = {}
+        self._utxo_counter = 0
+
+    @property
+    def balances(self):
+        result = {}
+        for utxo in self.utxos.values():
+            result[utxo["address"]] = (
+                result.get(utxo["address"], 0) + utxo["amount"]
+            )
+        return result
+
+    def get_balance(self, address):
+        return self.balances.get(address, 0)
+
+    def get_utxos(self, address):
+        return [
+            (key, utxo)
+            for key, utxo in self.utxos.items()
+            if utxo["address"] == address
+        ]
+
+    def _create_utxo(self, address, amount, tx_id):
+        key = f"{tx_id}:{self._utxo_counter}"
+        self._utxo_counter += 1
+        self.utxos[key] = {"address": address, "amount": amount}
+        return key
 
     def create_genesis_block(self):
         return Block(0, "Genesis Block", "0")
@@ -119,33 +147,59 @@ class Blockchain:
 
         self.chain.append(new_block)
 
-        # Mining reward
-        self.balances[miner_address] = (
-            self.balances.get(miner_address, 0)
-            + self.mining_reward
+        # Mining reward as a UTXO (coinbase)
+        self._create_utxo(
+            miner_address,
+            self.mining_reward,
+            f"block{new_block.index}_coinbase"
         )
 
-        # Process transactions
-        for transaction in transactions:
+        # Process transactions against the UTXO set
+        for tx_index, transaction in enumerate(transactions):
 
             if not transaction.verify():
                 print("Transaction failed: invalid signature")
                 continue
 
-            sender_balance = self.balances.get(
-                transaction.sender, 0
+            sender_utxos = self.get_utxos(transaction.sender)
+            total_input = sum(
+                utxo["amount"] for _, utxo in sender_utxos
             )
 
-            if sender_balance < transaction.amount:
+            if total_input < transaction.amount:
                 print("Transaction failed: insufficient balance")
                 continue
 
-            self.balances[transaction.sender] -= transaction.amount
+            # Select UTXOs to spend, in order, until covered
+            selected = []
+            selected_total = 0
+            for key, utxo in sender_utxos:
+                selected.append(key)
+                selected_total += utxo["amount"]
+                if selected_total >= transaction.amount:
+                    break
 
-            self.balances[transaction.receiver] = (
-                self.balances.get(transaction.receiver, 0)
-                + transaction.amount
+            # Spend the selected UTXOs (removes them, prevents double-spend)
+            for key in selected:
+                del self.utxos[key]
+
+            tx_id = f"block{new_block.index}_tx{tx_index}"
+
+            # Receiver gets a new UTXO
+            self._create_utxo(
+                transaction.receiver,
+                transaction.amount,
+                tx_id
             )
+
+            # Change back to sender, if any
+            change = selected_total - transaction.amount
+            if change > 0:
+                self._create_utxo(
+                    transaction.sender,
+                    change,
+                    tx_id
+                )
 
     def is_chain_valid(self):
 
@@ -209,6 +263,9 @@ print("----------")
 print("Is blockchain valid?", blockchain.is_chain_valid())
 print("Tayo balance:", blockchain.balances[tayo_wallet.address])
 print("Bob balance:", blockchain.balances[bob_wallet.address])
+print("Tayo UTXOs:", len(blockchain.get_utxos(tayo_wallet.address)))
+print("Bob UTXOs:", len(blockchain.get_utxos(bob_wallet.address)))
+print("Total UTXOs:", len(blockchain.utxos))
 tayo_wallet = Wallet("Tayo")
 bob_wallet = Wallet("Bob")
 
