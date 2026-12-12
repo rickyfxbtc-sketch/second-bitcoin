@@ -40,6 +40,19 @@ class Transaction:
         except (BadSignatureError, ValueError, TypeError):
             return False
 
+    def is_well_formed(self):
+        # Block/transaction rules: amount must be a positive integer,
+        # sender and receiver must be set, and no self-transfer.
+        if type(self.amount) is not int:
+            return False
+        if self.amount <= 0:
+            return False
+        if not self.sender or not self.receiver:
+            return False
+        if self.sender == self.receiver:
+            return False
+        return True
+
     def __repr__(self):
         return (
             f"Transaction({self.sender}->{self.receiver}:"
@@ -89,10 +102,18 @@ class Block:
 
 
 class Blockchain:
+    # Step 10 monetary policy.
+    # HALVING_INTERVAL is 10 for the prototype so halving can be
+    # tested quickly. Change it for mainnet before launch.
+    INITIAL_REWARD = 50
+    HALVING_INTERVAL = 10
+    MAX_SUPPLY = 21000000
+    MAX_TRANSACTIONS_PER_BLOCK = 10
+
     def __init__(self):
         self.chain = [self.create_genesis_block()]
         self.difficulty = 4
-        self.mining_reward = 50
+        self.mining_reward = self.INITIAL_REWARD
         # UTXO set: key -> {"address":, "amount":}
         # key is f"{tx_id}:{counter}"
         self.utxos = {}
@@ -106,6 +127,22 @@ class Blockchain:
                 result.get(utxo["address"], 0) + utxo["amount"]
             )
         return result
+
+    @property
+    def total_minted(self):
+        return sum(block.reward for block in self.chain)
+
+    def get_block_reward(self, height):
+        halvings = height // self.HALVING_INTERVAL
+        reward = self.INITIAL_REWARD // (2 ** halvings)
+        if reward <= 0:
+            return 0
+        remaining = self.MAX_SUPPLY - self.total_minted
+        if remaining <= 0:
+            return 0
+        if reward > remaining:
+            return remaining
+        return reward
 
     def get_balance(self, address):
         return self.balances.get(address, 0)
@@ -131,6 +168,11 @@ class Blockchain:
         if transactions is None:
             transactions = []
 
+        # Block rule: too many transactions in one block is rejected.
+        if len(transactions) > self.MAX_TRANSACTIONS_PER_BLOCK:
+            print("Block rejected: too many transactions")
+            return None
+
         previous_block = self.chain[-1]
 
         new_block = Block(
@@ -141,21 +183,45 @@ class Blockchain:
 
         new_block.transactions = transactions
 
-        new_block.reward = self.mining_reward
+        # Halving: reward depends on block height.
+        new_block.reward = self.get_block_reward(new_block.index)
 
         new_block.mine_block(self.difficulty)
 
+        # Block rules: index, link, timestamp and PoW must check out
+        # before the block is accepted.
+        if new_block.index != previous_block.index + 1:
+            print("Block rejected: bad index")
+            return None
+        if new_block.previous_hash != previous_block.hash:
+            print("Block rejected: bad previous hash")
+            return None
+        if new_block.timestamp <= previous_block.timestamp:
+            print("Block rejected: bad timestamp")
+            return None
+        if new_block.timestamp > time.time() + 7200:
+            print("Block rejected: timestamp too far in future")
+            return None
+        if new_block.hash[:self.difficulty] != "0" * self.difficulty:
+            print("Block rejected: hash does not meet difficulty")
+            return None
+
         self.chain.append(new_block)
 
-        # Mining reward as a UTXO (coinbase)
-        self._create_utxo(
-            miner_address,
-            self.mining_reward,
-            f"block{new_block.index}_coinbase"
-        )
+        # Mining reward as a UTXO (coinbase), only if reward > 0.
+        if new_block.reward > 0:
+            self._create_utxo(
+                miner_address,
+                new_block.reward,
+                f"block{new_block.index}_coinbase"
+            )
 
         # Process transactions against the UTXO set
         for tx_index, transaction in enumerate(transactions):
+
+            if not transaction.is_well_formed():
+                print("Transaction failed: bad transaction rules")
+                continue
 
             if not transaction.verify():
                 print("Transaction failed: invalid signature")
@@ -201,6 +267,8 @@ class Blockchain:
                     tx_id
                 )
 
+        return new_block
+
     def is_chain_valid(self):
 
         for i in range(1, len(self.chain)):
@@ -213,6 +281,39 @@ class Blockchain:
 
             if current_block.previous_hash != previous_block.hash:
                 return False
+
+            if current_block.index != previous_block.index + 1:
+                return False
+
+            if current_block.timestamp <= previous_block.timestamp:
+                return False
+
+            if current_block.timestamp > time.time() + 7200:
+                return False
+
+            if current_block.hash[:self.difficulty] != "0" * self.difficulty:
+                return False
+
+            # Reward must match the halving schedule for this height.
+            expected_reward = (
+                self.INITIAL_REWARD
+                // (2 ** (current_block.index // self.HALVING_INTERVAL))
+            )
+            if current_block.reward != expected_reward:
+                return False
+
+            if len(current_block.transactions) > self.MAX_TRANSACTIONS_PER_BLOCK:
+                return False
+
+            seen_signatures = set()
+            for transaction in current_block.transactions:
+                if not transaction.is_well_formed():
+                    return False
+                if not transaction.verify():
+                    return False
+                if transaction.signature in seen_signatures:
+                    return False
+                seen_signatures.add(transaction.signature)
 
         return True
 
@@ -266,6 +367,9 @@ print("Bob balance:", blockchain.balances[bob_wallet.address])
 print("Tayo UTXOs:", len(blockchain.get_utxos(tayo_wallet.address)))
 print("Bob UTXOs:", len(blockchain.get_utxos(bob_wallet.address)))
 print("Total UTXOs:", len(blockchain.utxos))
+print("Total minted:", blockchain.total_minted)
+print("Max supply:", blockchain.MAX_SUPPLY)
+print("Next block reward:", blockchain.get_block_reward(len(blockchain.chain)))
 tayo_wallet = Wallet("Tayo")
 bob_wallet = Wallet("Bob")
 
