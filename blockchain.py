@@ -53,6 +53,22 @@ class Transaction:
             return False
         return True
 
+    def to_dict(self):
+        return {
+            "sender": self.sender,
+            "receiver": self.receiver,
+            "amount": self.amount,
+            "sender_public_key": self.sender_public_key,
+            "signature": self.signature,
+        }
+
+    @classmethod
+    def from_dict(cls, data):
+        tx = cls(data["sender"], data["receiver"], data["amount"])
+        tx.sender_public_key = data.get("sender_public_key")
+        tx.signature = data.get("signature")
+        return tx
+
     def __repr__(self):
         return (
             f"Transaction({self.sender}->{self.receiver}:"
@@ -72,13 +88,14 @@ class Wallet:
 
 
 class Block:
-    def __init__(self, index, data, previous_hash):
+    def __init__(self, index, data, previous_hash, miner_address=""):
         self.index = index
         self.timestamp = time.time()
         self.data = data
         self.transactions = []
         self.reward = 0
         self.previous_hash = previous_hash
+        self.miner_address = miner_address
         self.nonce = 0
         self.hash = self.calculate_hash()
 
@@ -90,6 +107,7 @@ class Block:
             + str(self.transactions)
             + str(self.reward)
             + str(self.previous_hash)
+            + str(self.miner_address)
             + str(self.nonce)
         )
 
@@ -99,6 +117,36 @@ class Block:
         while self.hash[:difficulty] != "0" * difficulty:
             self.nonce += 1
             self.hash = self.calculate_hash()
+
+    def to_dict(self):
+        return {
+            "index": self.index,
+            "timestamp": self.timestamp,
+            "data": self.data,
+            "transactions": [tx.to_dict() for tx in self.transactions],
+            "reward": self.reward,
+            "previous_hash": self.previous_hash,
+            "miner_address": self.miner_address,
+            "nonce": self.nonce,
+            "hash": self.hash,
+        }
+
+    @classmethod
+    def from_dict(cls, data):
+        block = cls(
+            data["index"],
+            data["data"],
+            data["previous_hash"],
+            data.get("miner_address", ""),
+        )
+        block.timestamp = data["timestamp"]
+        block.transactions = [
+            Transaction.from_dict(tx) for tx in data["transactions"]
+        ]
+        block.reward = data["reward"]
+        block.nonce = data["nonce"]
+        block.hash = data["hash"]
+        return block
 
 
 class Blockchain:
@@ -118,6 +166,8 @@ class Blockchain:
         # key is f"{tx_id}:{counter}"
         self.utxos = {}
         self._utxo_counter = 0
+        # Step 11: pending transactions waiting to be mined.
+        self.mempool = []
 
     @property
     def balances(self):
@@ -163,6 +213,34 @@ class Blockchain:
     def create_genesis_block(self):
         return Block(0, "Genesis Block", "0")
 
+    def add_transaction(self, transaction):
+        if not transaction.is_well_formed():
+            return False
+        if not transaction.verify():
+            return False
+        for existing in self.mempool:
+            if existing.signature == transaction.signature:
+                return False
+        for block in self.chain:
+            for existing in block.transactions:
+                if existing.signature == transaction.signature:
+                    return False
+        self.mempool.append(transaction)
+        return True
+
+    def mine_pending_transactions(self, miner_address, data="Mined block"):
+        if not self.mempool:
+            return self.add_block(data, miner_address, [])
+        txs = self.mempool[:self.MAX_TRANSACTIONS_PER_BLOCK]
+        block = self.add_block(data, miner_address, txs)
+        if block is not None:
+            included = {tx.signature for tx in txs}
+            self.mempool = [
+                tx for tx in self.mempool
+                if tx.signature not in included
+            ]
+        return block
+
     def add_block(self, data, miner_address, transactions=None):
 
         if transactions is None:
@@ -178,7 +256,8 @@ class Blockchain:
         new_block = Block(
             len(self.chain),
             data,
-            previous_block.hash
+            previous_block.hash,
+            miner_address,
         )
 
         new_block.transactions = transactions
@@ -269,6 +348,150 @@ class Blockchain:
 
         return new_block
 
+    def is_valid_block(self, block, previous_block):
+        if block.index != previous_block.index + 1:
+            return False
+        if block.previous_hash != previous_block.hash:
+            return False
+        if block.timestamp <= previous_block.timestamp:
+            return False
+        if block.timestamp > time.time() + 7200:
+            return False
+        if block.hash != block.calculate_hash():
+            return False
+        if block.hash[:self.difficulty] != "0" * self.difficulty:
+            return False
+        expected_reward = (
+            self.INITIAL_REWARD
+            // (2 ** (block.index // self.HALVING_INTERVAL))
+        )
+        if block.reward != expected_reward:
+            return False
+        if len(block.transactions) > self.MAX_TRANSACTIONS_PER_BLOCK:
+            return False
+        seen_signatures = set()
+        for transaction in block.transactions:
+            if not transaction.is_well_formed():
+                return False
+            if not transaction.verify():
+                return False
+            if transaction.signature in seen_signatures:
+                return False
+            seen_signatures.add(transaction.signature)
+        return True
+
+    def add_received_block(self, block):
+        if not self.chain:
+            return False
+        previous_block = self.chain[-1]
+        if block.index != len(self.chain):
+            return False
+        if not self.is_valid_block(block, previous_block):
+            return False
+        self.chain.append(block)
+        if block.reward > 0 and block.miner_address:
+            self._create_utxo(
+                block.miner_address,
+                block.reward,
+                f"block{block.index}_coinbase"
+            )
+        # Apply its transactions to the UTXO set, same as add_block.
+        # Use a temporary copy of the UTXO logic by replaying the
+        # transactions through the same checks.
+        for tx_index, transaction in enumerate(block.transactions):
+            if not transaction.is_well_formed():
+                continue
+            if not transaction.verify():
+                continue
+            sender_utxos = self.get_utxos(transaction.sender)
+            total_input = sum(
+                utxo["amount"] for _, utxo in sender_utxos
+            )
+            if total_input < transaction.amount:
+                continue
+            selected = []
+            selected_total = 0
+            for key, utxo in sender_utxos:
+                selected.append(key)
+                selected_total += utxo["amount"]
+                if selected_total >= transaction.amount:
+                    break
+            for key in selected:
+                if key in self.utxos:
+                    del self.utxos[key]
+            tx_id = f"block{block.index}_tx{tx_index}"
+            self._create_utxo(
+                transaction.receiver,
+                transaction.amount,
+                tx_id
+            )
+            change = selected_total - transaction.amount
+            if change > 0:
+                self._create_utxo(
+                    transaction.sender,
+                    change,
+                    tx_id
+                )
+        # Remove any mempool transactions now included in this block.
+        included = {tx.signature for tx in block.transactions}
+        self.mempool = [
+            tx for tx in self.mempool
+            if tx.signature not in included
+        ]
+        return True
+
+    def to_dict(self):
+        return {
+            "chain": [block.to_dict() for block in self.chain],
+            "utxos": self.utxos,
+            "utxo_counter": self._utxo_counter,
+        }
+
+    @classmethod
+    def from_dict(cls, data):
+        chain_obj = cls()
+        chain_obj.chain = [
+            Block.from_dict(block) for block in data["chain"]
+        ]
+        chain_obj.utxos = {
+            key: {"address": value["address"], "amount": value["amount"]}
+            for key, value in data.get("utxos", {}).items()
+        }
+        chain_obj._utxo_counter = data.get("utxo_counter", 0)
+        chain_obj.mempool = []
+        return chain_obj
+
+    def replace_chain(self, data):
+        try:
+            new_chain = self.from_dict(data)
+        except (KeyError, TypeError, ValueError):
+            return False
+        if len(new_chain.chain) <= len(self.chain):
+            return False
+        # Validate the whole new chain.
+        temp = Blockchain()
+        temp.chain = [new_chain.chain[0]]
+        temp.utxos = {}
+        temp._utxo_counter = 0
+        # Genesis must match.
+        if new_chain.chain[0].hash != temp.chain[0].hash:
+            # Genesis differs only by timestamp, so check index/data only.
+            if (
+                new_chain.chain[0].index != 0
+                or new_chain.chain[0].data != "Genesis Block"
+            ):
+                return False
+        for i in range(1, len(new_chain.chain)):
+            if not temp.is_valid_block(
+                new_chain.chain[i], new_chain.chain[i - 1]
+            ):
+                return False
+        self.chain = new_chain.chain
+        self.utxos = new_chain.utxos
+        self._utxo_counter = new_chain._utxo_counter
+        self.mempool = []
+        return True
+
     def is_chain_valid(self):
 
         for i in range(1, len(self.chain)):
@@ -276,44 +499,8 @@ class Blockchain:
             current_block = self.chain[i]
             previous_block = self.chain[i - 1]
 
-            if current_block.hash != current_block.calculate_hash():
+            if not self.is_valid_block(current_block, previous_block):
                 return False
-
-            if current_block.previous_hash != previous_block.hash:
-                return False
-
-            if current_block.index != previous_block.index + 1:
-                return False
-
-            if current_block.timestamp <= previous_block.timestamp:
-                return False
-
-            if current_block.timestamp > time.time() + 7200:
-                return False
-
-            if current_block.hash[:self.difficulty] != "0" * self.difficulty:
-                return False
-
-            # Reward must match the halving schedule for this height.
-            expected_reward = (
-                self.INITIAL_REWARD
-                // (2 ** (current_block.index // self.HALVING_INTERVAL))
-            )
-            if current_block.reward != expected_reward:
-                return False
-
-            if len(current_block.transactions) > self.MAX_TRANSACTIONS_PER_BLOCK:
-                return False
-
-            seen_signatures = set()
-            for transaction in current_block.transactions:
-                if not transaction.is_well_formed():
-                    return False
-                if not transaction.verify():
-                    return False
-                if transaction.signature in seen_signatures:
-                    return False
-                seen_signatures.add(transaction.signature)
 
         return True
 
