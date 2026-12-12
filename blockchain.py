@@ -1,7 +1,7 @@
 import hashlib
 import time
 
-from ecdsa import SigningKey, SECP256k1
+from ecdsa import SigningKey, VerifyingKey, SECP256k1, BadSignatureError
 
 
 class Transaction:
@@ -9,6 +9,42 @@ class Transaction:
         self.sender = sender
         self.receiver = receiver
         self.amount = amount
+        self.sender_public_key = None
+        self.signature = None
+
+    def get_message(self):
+        return f"{self.sender}{self.receiver}{self.amount}"
+
+    def sign(self, wallet):
+        self.sender_public_key = wallet.public_key
+        self.signature = wallet.sign(self.get_message())
+
+    def verify(self):
+        if not self.signature or not self.sender_public_key:
+            return False
+        # Sender address must match the public key that signed it
+        address = hashlib.sha256(
+            self.sender_public_key.encode()
+        ).hexdigest()
+        if address != self.sender:
+            return False
+        try:
+            verifying_key = VerifyingKey.from_string(
+                bytes.fromhex(self.sender_public_key),
+                curve=SECP256k1
+            )
+            return verifying_key.verify(
+                bytes.fromhex(self.signature),
+                self.get_message().encode()
+            )
+        except (BadSignatureError, ValueError, TypeError):
+            return False
+
+    def __repr__(self):
+        return (
+            f"Transaction({self.sender}->{self.receiver}:"
+            f"{self.amount}, sig={self.signature})"
+        )
 
 class Wallet:
     def __init__(self, name):
@@ -92,6 +128,10 @@ class Blockchain:
         # Process transactions
         for transaction in transactions:
 
+            if not transaction.verify():
+                print("Transaction failed: invalid signature")
+                continue
+
             sender_balance = self.balances.get(
                 transaction.sender, 0
             )
@@ -133,6 +173,7 @@ transaction1 = Transaction(
     bob_wallet.address,
     10
 )
+transaction1.sign(tayo_wallet)
 
 blockchain.add_block(
     "Block 1",
