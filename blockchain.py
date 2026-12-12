@@ -1,0 +1,179 @@
+import hashlib
+import time
+
+
+class Transaction:
+    def __init__(self, sender, receiver, amount):
+        self.sender = sender
+        self.receiver = receiver
+        self.amount = amount
+
+class Wallet:
+    def __init__(self, name):
+        self.name = name
+        self.private_key = hashlib.sha256(
+            (name + str(time.time())).encode()
+        ).hexdigest()
+
+        self.public_key = hashlib.sha256(
+            self.private_key.encode()
+        ).hexdigest()
+
+        self.address = hashlib.sha256(
+            self.public_key.encode()
+        ).hexdigest()
+
+
+class Block:
+    def __init__(self, index, data, previous_hash):
+        self.index = index
+        self.timestamp = time.time()
+        self.data = data
+        self.transactions = []
+        self.reward = 0
+        self.previous_hash = previous_hash
+        self.nonce = 0
+        self.hash = self.calculate_hash()
+
+    def calculate_hash(self):
+        block_string = (
+            str(self.index)
+            + str(self.timestamp)
+            + str(self.data)
+            + str(self.transactions)
+            + str(self.reward)
+            + str(self.previous_hash)
+            + str(self.nonce)
+        )
+
+        return hashlib.sha256(block_string.encode()).hexdigest()
+
+    def mine_block(self, difficulty):
+        while self.hash[:difficulty] != "0" * difficulty:
+            self.nonce += 1
+            self.hash = self.calculate_hash()
+
+
+class Blockchain:
+    def __init__(self):
+        self.chain = [self.create_genesis_block()]
+        self.difficulty = 4
+        self.mining_reward = 50
+        self.balances = {}
+
+    def create_genesis_block(self):
+        return Block(0, "Genesis Block", "0")
+
+    def add_block(self, data, miner_address, transactions=None):
+
+        if transactions is None:
+            transactions = []
+
+        previous_block = self.chain[-1]
+
+        new_block = Block(
+            len(self.chain),
+            data,
+            previous_block.hash
+        )
+
+        new_block.transactions = transactions
+
+        new_block.reward = self.mining_reward
+
+        new_block.mine_block(self.difficulty)
+
+        self.chain.append(new_block)
+
+        # Mining reward
+        self.balances[miner_address] = (
+            self.balances.get(miner_address, 0)
+            + self.mining_reward
+        )
+
+        # Process transactions
+        for transaction in transactions:
+
+            sender_balance = self.balances.get(
+                transaction.sender, 0
+            )
+
+            if sender_balance < transaction.amount:
+                print("Transaction failed: insufficient balance")
+                continue
+
+            self.balances[transaction.sender] -= transaction.amount
+
+            self.balances[transaction.receiver] = (
+                self.balances.get(transaction.receiver, 0)
+                + transaction.amount
+            )
+
+    def is_chain_valid(self):
+
+        for i in range(1, len(self.chain)):
+
+            current_block = self.chain[i]
+            previous_block = self.chain[i - 1]
+
+            if current_block.hash != current_block.calculate_hash():
+                return False
+
+            if current_block.previous_hash != previous_block.hash:
+                return False
+
+        return True
+
+
+blockchain = Blockchain()
+
+tayo_wallet = Wallet("Tayo")
+bob_wallet = Wallet("Bob")
+
+transaction1 = Transaction(
+    tayo_wallet.address,
+    bob_wallet.address,
+    10
+)
+
+blockchain.add_block(
+    "Block 1",
+    tayo_wallet.address,
+    [transaction1]
+)
+
+blockchain.add_block(
+    "Block 2",
+    tayo_wallet.address
+)
+
+
+for block in blockchain.chain:
+
+    print("----------")
+    print("Block:", block.index)
+    print("Data:", block.data)
+    print("Previous Hash:", block.previous_hash)
+    print("Hash:", block.hash)
+
+    for transaction in block.transactions:
+        print(
+            "Transaction:",
+            transaction.sender,
+            "->",
+            transaction.receiver,
+            transaction.amount
+        )
+
+
+print("----------")
+print("Is blockchain valid?", blockchain.is_chain_valid())
+print("Tayo balance:", blockchain.balances[tayo_wallet.address])
+print("Bob balance:", blockchain.balances[bob_wallet.address])
+tayo_wallet = Wallet("Tayo")
+bob_wallet = Wallet("Bob")
+
+print("Tayo public key:", tayo_wallet.public_key)
+print("Bob public key:", bob_wallet.public_key)
+print("Tayo address:", tayo_wallet.address)
+print("Bob address:", bob_wallet.address)
