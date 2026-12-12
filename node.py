@@ -6,7 +6,8 @@ Usage:
 
 The first node mines the demo blocks. A second node syncs the chain
 from its peer on startup, then keeps listening for new blocks and
-transactions.
+transactions. Step 12: nodes run consensus every 30 seconds,
+adopting the longest fully valid chain among their peers.
 """
 
 import argparse
@@ -59,8 +60,16 @@ def main():
     try:
         while True:
             time.sleep(10)
+            before = len(blockchain.chain)
+            changed = node.resolve_conflicts()
+            if changed:
+                print(
+                    f"Consensus: adopted longer chain "
+                    f"{before} -> {len(blockchain.chain)} blocks"
+                )
             print(
                 f"Chain: {len(blockchain.chain)} blocks, "
+                f"valid: {blockchain.is_chain_valid()}, "
                 f"mempool: {len(blockchain.mempool)} txs, "
                 f"peers: {len(node.peers)}"
             )

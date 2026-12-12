@@ -1,4 +1,4 @@
-"""Step 11: Peer-to-peer network for Second Bitcoin.
+"""Step 12: Consensus and synchronization for Second Bitcoin.
 
 Uses only the Python standard library: socket, threading and json.
 Messages are one JSON object per line.
@@ -6,14 +6,22 @@ Messages are one JSON object per line.
 Message types:
 - {"type": "get_chain"} -> peer replies {"type": "chain", "data": {...}}
 - {"type": "chain", "data": {...}} -> adopt if longer and valid
-- {"type": "new_block", "data": {...}} -> validate and add, then relay
+- {"type": "new_block", "data": {...}} -> validate and add, then relay;
+  if it does not fit the local chain, sync from peers to resolve a fork
 - {"type": "new_transaction", "data": {...}} -> validate and add to mempool, then relay
+- {"type": "get_peers"} -> peer replies {"type": "peers", "data": [...]}
+- {"type": "peers", "data": [...]} -> learn new peer addresses
 - {"type": "ping"} -> peer replies {"type": "pong"}
+
+Consensus rule: the longest fully valid chain wins. A chain is
+fully valid only if every block checks out and a full UTXO replay
+of its blocks produces exactly its claimed UTXO set.
 """
 
 import json
 import socket
 import threading
+import time
 
 from blockchain import Block, Blockchain, Transaction
 
@@ -49,6 +57,8 @@ class P2PNode:
         # Sync from peers on startup.
         for host, port in list(self.peers):
             self.request_chain(host, port)
+            self.request_peers(host, port)
+        self.start_sync_loop()
         return thread
 
     def stop(self):
@@ -58,6 +68,25 @@ class P2PNode:
                 self._server.close()
             except OSError:
                 pass
+
+    def start_sync_loop(self, interval=30):
+        def loop():
+            while self._running:
+                time.sleep(interval)
+                if not self._running:
+                    break
+                try:
+                    self.resolve_conflicts()
+                except Exception:
+                    pass
+                try:
+                    self.discover_peers()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        return thread
 
     def _serve(self):
         while self._running:
@@ -119,6 +148,20 @@ class P2PNode:
             if data:
                 self.blockchain.replace_chain(data)
             return None
+        if msg_type == "get_peers":
+            return {
+                "type": "peers",
+                "data": [f"{h}:{p}" for h, p in sorted(self.peers)],
+            }
+        if msg_type == "peers":
+            for peer in message.get("data") or []:
+                try:
+                    parsed = parse_peer(peer)
+                except (ValueError, TypeError):
+                    continue
+                if parsed != (self.host, self.port):
+                    self.peers.add(parsed)
+            return None
         if msg_type == "new_block":
             data = message.get("data")
             if data:
@@ -131,6 +174,13 @@ class P2PNode:
                         {"type": "new_block", "data": data},
                         skip=None,
                     )
+                elif block.index >= len(self.blockchain.chain):
+                    # Does not fit: possible fork or we are behind.
+                    # Sync the full chain from peers in the background.
+                    thread = threading.Thread(
+                        target=self.resolve_conflicts, daemon=True
+                    )
+                    thread.start()
             return None
         if msg_type == "new_transaction":
             data = message.get("data")
@@ -181,6 +231,61 @@ class P2PNode:
         if reply and reply.get("type") == "chain" and reply.get("data"):
             return self.blockchain.replace_chain(reply["data"])
         return False
+
+    def resolve_conflicts(self):
+        """Step 12 consensus: adopt the longest fully valid chain
+        among our peers. Returns True if our chain was replaced.
+        """
+        best_data = None
+        best_len = len(self.blockchain.chain)
+        for host, port in list(self.peers):
+            reply = self.send_message(
+                host,
+                port,
+                {
+                    "type": "get_chain",
+                    "listen_host": self.host,
+                    "listen_port": self.port,
+                },
+                expect_reply=True,
+            )
+            if not reply or reply.get("type") != "chain":
+                continue
+            data = reply.get("data")
+            if not data:
+                continue
+            try:
+                chain_len = len(data["chain"])
+            except (KeyError, TypeError):
+                continue
+            if chain_len <= best_len:
+                continue
+            if not self.blockchain.validate_chain_data(data):
+                continue
+            best_data = data
+            best_len = chain_len
+        if best_data is None:
+            return False
+        return self.blockchain.replace_chain(best_data)
+
+    def request_peers(self, host, port):
+        reply = self.send_message(
+            host, port, {"type": "get_peers"}, expect_reply=True
+        )
+        if reply and reply.get("type") == "peers":
+            for peer in reply.get("data") or []:
+                try:
+                    parsed = parse_peer(peer)
+                except (ValueError, TypeError):
+                    continue
+                if parsed != (self.host, self.port):
+                    self.peers.add(parsed)
+            return True
+        return False
+
+    def discover_peers(self):
+        for host, port in list(self.peers):
+            self.request_peers(host, port)
 
     def broadcast(self, message, skip=None):
         for host, port in list(self.peers):

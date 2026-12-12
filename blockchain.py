@@ -461,6 +461,122 @@ class Blockchain:
         chain_obj.mempool = []
         return chain_obj
 
+    def _replay_utxos_from_chain(self, chain):
+        """Replay blocks to rebuild the UTXO set.
+
+        Returns (utxos, counter). Uses the same rules as add_block:
+        coinbase first, then each transaction in order, skipping
+        transactions that are badly formed, badly signed, or
+        underfunded. Used by Step 12 consensus to check that a
+        chain's claimed UTXOs actually follow from its blocks.
+        """
+        utxos = {}
+        counter = 0
+
+        def create_utxo(address, amount, tx_id):
+            nonlocal counter
+            key = f"{tx_id}:{counter}"
+            counter += 1
+            utxos[key] = {"address": address, "amount": amount}
+            return key
+
+        for block in chain[1:]:
+            if block.reward > 0 and block.miner_address:
+                create_utxo(
+                    block.miner_address,
+                    block.reward,
+                    f"block{block.index}_coinbase",
+                )
+            for tx_index, transaction in enumerate(block.transactions):
+                if not transaction.is_well_formed():
+                    continue
+                if not transaction.verify():
+                    continue
+                sender_utxos = [
+                    (key, utxo)
+                    for key, utxo in utxos.items()
+                    if utxo["address"] == transaction.sender
+                ]
+                total_input = sum(
+                    utxo["amount"] for _, utxo in sender_utxos
+                )
+                if total_input < transaction.amount:
+                    continue
+                selected = []
+                selected_total = 0
+                for key, utxo in sender_utxos:
+                    selected.append(key)
+                    selected_total += utxo["amount"]
+                    if selected_total >= transaction.amount:
+                        break
+                for key in selected:
+                    del utxos[key]
+                tx_id = f"block{block.index}_tx{tx_index}"
+                create_utxo(
+                    transaction.receiver,
+                    transaction.amount,
+                    tx_id,
+                )
+                change = selected_total - transaction.amount
+                if change > 0:
+                    create_utxo(
+                        transaction.sender,
+                        change,
+                        tx_id,
+                    )
+        return utxos, counter
+
+    def validate_chain_data(self, data):
+        """Step 12: fully validate a chain received from a peer.
+
+        Checks genesis, every block's structure, hash, PoW,
+        reward and signatures, then replays the whole chain to
+        rebuild the UTXO set and checks it matches the claimed
+        UTXOs. Returns True only if everything checks out.
+        """
+        try:
+            chain = [
+                Block.from_dict(block) for block in data["chain"]
+            ]
+            claimed_utxos = data.get("utxos", {})
+            claimed_counter = data.get("utxo_counter")
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
+        if not chain:
+            return False
+        genesis = chain[0]
+        if genesis.index != 0:
+            return False
+        if genesis.data != "Genesis Block":
+            return False
+        if genesis.previous_hash != "0":
+            return False
+        if genesis.hash != genesis.calculate_hash():
+            return False
+        for i in range(1, len(chain)):
+            if not self.is_valid_block(chain[i], chain[i - 1]):
+                return False
+        replayed_utxos, replayed_counter = (
+            self._replay_utxos_from_chain(chain)
+        )
+        # Normalise claimed UTXOs for comparison.
+        try:
+            normalised_claimed = {
+                key: {
+                    "address": value["address"],
+                    "amount": value["amount"],
+                }
+                for key, value in claimed_utxos.items()
+            }
+        except (AttributeError, KeyError, TypeError):
+            return False
+        if replayed_utxos != normalised_claimed:
+            return False
+        if claimed_counter is not None:
+            if claimed_counter != replayed_counter:
+                return False
+        return True
+
     def replace_chain(self, data):
         try:
             new_chain = self.from_dict(data)
@@ -468,24 +584,10 @@ class Blockchain:
             return False
         if len(new_chain.chain) <= len(self.chain):
             return False
-        # Validate the whole new chain.
-        temp = Blockchain()
-        temp.chain = [new_chain.chain[0]]
-        temp.utxos = {}
-        temp._utxo_counter = 0
-        # Genesis must match.
-        if new_chain.chain[0].hash != temp.chain[0].hash:
-            # Genesis differs only by timestamp, so check index/data only.
-            if (
-                new_chain.chain[0].index != 0
-                or new_chain.chain[0].data != "Genesis Block"
-            ):
-                return False
-        for i in range(1, len(new_chain.chain)):
-            if not temp.is_valid_block(
-                new_chain.chain[i], new_chain.chain[i - 1]
-            ):
-                return False
+        # Step 12: only adopt a longer chain that fully validates,
+        # including UTXO replay.
+        if not self.validate_chain_data(data):
+            return False
         self.chain = new_chain.chain
         self.utxos = new_chain.utxos
         self._utxo_counter = new_chain._utxo_counter
@@ -502,65 +604,72 @@ class Blockchain:
             if not self.is_valid_block(current_block, previous_block):
                 return False
 
+        # Step 12: UTXOs must match a full replay of the chain.
+        replayed_utxos, _ = self._replay_utxos_from_chain(self.chain)
+        if replayed_utxos != self.utxos:
+            return False
+
         return True
 
 
-blockchain = Blockchain()
+if __name__ == "__main__":
+    blockchain = Blockchain()
 
-tayo_wallet = Wallet("Tayo")
-bob_wallet = Wallet("Bob")
+    tayo_wallet = Wallet("Tayo")
+    bob_wallet = Wallet("Bob")
 
-transaction1 = Transaction(
-    tayo_wallet.address,
-    bob_wallet.address,
-    10
-)
-transaction1.sign(tayo_wallet)
+    transaction1 = Transaction(
+        tayo_wallet.address,
+        bob_wallet.address,
+        10
+    )
+    transaction1.sign(tayo_wallet)
 
-blockchain.add_block(
-    "Block 1",
-    tayo_wallet.address,
-    [transaction1]
-)
+    blockchain.add_block(
+        "Block 1",
+        tayo_wallet.address,
+        [transaction1]
+    )
 
-blockchain.add_block(
-    "Block 2",
-    tayo_wallet.address
-)
+    blockchain.add_block(
+        "Block 2",
+        tayo_wallet.address
+    )
 
+    for block in blockchain.chain:
 
-for block in blockchain.chain:
+        print("----------")
+        print("Block:", block.index)
+        print("Data:", block.data)
+        print("Previous Hash:", block.previous_hash)
+        print("Hash:", block.hash)
+
+        for transaction in block.transactions:
+            print(
+                "Transaction:",
+                transaction.sender,
+                "->",
+                transaction.receiver,
+                transaction.amount
+            )
 
     print("----------")
-    print("Block:", block.index)
-    print("Data:", block.data)
-    print("Previous Hash:", block.previous_hash)
-    print("Hash:", block.hash)
+    print("Is blockchain valid?", blockchain.is_chain_valid())
+    print("Tayo balance:", blockchain.balances[tayo_wallet.address])
+    print("Bob balance:", blockchain.balances[bob_wallet.address])
+    print("Tayo UTXOs:", len(blockchain.get_utxos(tayo_wallet.address)))
+    print("Bob UTXOs:", len(blockchain.get_utxos(bob_wallet.address)))
+    print("Total UTXOs:", len(blockchain.utxos))
+    print("Total minted:", blockchain.total_minted)
+    print("Max supply:", blockchain.MAX_SUPPLY)
+    print(
+        "Next block reward:",
+        blockchain.get_block_reward(len(blockchain.chain)),
+    )
+    tayo_wallet = Wallet("Tayo")
+    bob_wallet = Wallet("Bob")
 
-    for transaction in block.transactions:
-        print(
-            "Transaction:",
-            transaction.sender,
-            "->",
-            transaction.receiver,
-            transaction.amount
-        )
-
-
-print("----------")
-print("Is blockchain valid?", blockchain.is_chain_valid())
-print("Tayo balance:", blockchain.balances[tayo_wallet.address])
-print("Bob balance:", blockchain.balances[bob_wallet.address])
-print("Tayo UTXOs:", len(blockchain.get_utxos(tayo_wallet.address)))
-print("Bob UTXOs:", len(blockchain.get_utxos(bob_wallet.address)))
-print("Total UTXOs:", len(blockchain.utxos))
-print("Total minted:", blockchain.total_minted)
-print("Max supply:", blockchain.MAX_SUPPLY)
-print("Next block reward:", blockchain.get_block_reward(len(blockchain.chain)))
-tayo_wallet = Wallet("Tayo")
-bob_wallet = Wallet("Bob")
-
-print("Tayo public key:", tayo_wallet.public_key)
-print("Bob public key:", bob_wallet.public_key)
-print("Tayo address:", tayo_wallet.address)
-print("Bob address:", bob_wallet.address)
+    print("Tayo public key:", tayo_wallet.public_key)
+    print("Bob public key:", bob_wallet.public_key)
+    print("Tayo address:", tayo_wallet.address)
+    print("Bob address:", bob_wallet.address)
