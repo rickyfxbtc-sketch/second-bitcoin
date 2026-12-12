@@ -1,6 +1,8 @@
 import hashlib
 import time
 
+from ecdsa import SigningKey, SECP256k1
+
 
 class Transaction:
     def __init__(self, sender, receiver, amount):
@@ -11,17 +13,13 @@ class Transaction:
 class Wallet:
     def __init__(self, name):
         self.name = name
-        self.private_key = hashlib.sha256(
-            (name + str(time.time())).encode()
-        ).hexdigest()
+        self.signing_key = SigningKey.generate(curve=SECP256k1)
+        self.private_key = self.signing_key.to_string().hex()
+        self.public_key = self.signing_key.get_verifying_key().to_string().hex()
+        self.address = hashlib.sha256(self.public_key.encode()).hexdigest()
 
-        self.public_key = hashlib.sha256(
-            self.private_key.encode()
-        ).hexdigest()
-
-        self.address = hashlib.sha256(
-            self.public_key.encode()
-        ).hexdigest()
+    def sign(self, message):
+        return self.signing_key.sign(message.encode()).hex()
 
 
 class Block:
